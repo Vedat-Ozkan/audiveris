@@ -21,6 +21,8 @@
 // </editor-fold>
 package org.audiveris.omr.sheet.grid;
 
+import ij.process.ByteProcessor;
+
 import org.audiveris.omr.constant.Constant;
 import org.audiveris.omr.constant.ConstantSet;
 import org.audiveris.omr.glyph.Glyph;
@@ -42,6 +44,7 @@ import org.audiveris.omr.math.PointUtil;
 import static org.audiveris.omr.run.Orientation.HORIZONTAL;
 import static org.audiveris.omr.run.Orientation.VERTICAL;
 import org.audiveris.omr.sheet.Part;
+import org.audiveris.omr.sheet.Picture;
 import org.audiveris.omr.sheet.ProcessingSwitch;
 import org.audiveris.omr.sheet.Scale;
 import org.audiveris.omr.sheet.Sheet;
@@ -1499,46 +1502,83 @@ public class BarsRetriever
         return groups;
     }
 
+    //------------------//
+    // getLineSections //
+    //------------------//
+    private List<double[]> getLineSections (List<StaffFilament> discardedLines)
+    {
+        final Skew skew = sheet.getSkew();
+        final List<double[]> lineSections = new ArrayList<>();
+
+        for (StaffFilament line : discardedLines) {
+            for (Section section : line.getMembers()) {
+                final Rectangle box = section.getBounds();
+                final Point2D start = skew.deskewed(
+                        new Point2D.Double(box.x, box.getCenterY()));
+                final Point2D stop = skew.deskewed(
+                        new Point2D.Double(box.getMaxX(), box.getCenterY()));
+                lineSections.add(new double[] { start.getY(), start.getX(), stop.getX() });
+            }
+        }
+
+        lineSections.sort((s1, s2) -> Double.compare(s1[0], s2[0]));
+
+        return lineSections;
+    }
+
     //--------------------------//
     // getOneLineStaffOrdinates //
     //--------------------------//
     private List<Double> getOneLineStaffOrdinates (Staff staff,
-                                                   List<StaffFilament> discardedLines)
+                                                   List<double[]> lineSections)
     {
-        final int left = staff.getAbscissa(LEFT) + scale.getInterline();
-        final int right = staff.getAbscissa(RIGHT) - scale.getInterline();
-        final List<StaffFilament> pieces = new ArrayList<>();
-
-        for (StaffFilament line : discardedLines) {
-            final Rectangle box = line.getBounds();
-
-            if ((box.x < right) && (box.getMaxX() > left)) {
-                pieces.add(line);
-            }
-        }
-
         final Skew skew = sheet.getSkew();
+        final double left = skew.deskewed(staff.getFirstLine().getEndPoint(LEFT)).getX()
+                + scale.getInterline();
+        final double right = skew.deskewed(staff.getFirstLine().getEndPoint(RIGHT)).getX()
+                - scale.getInterline();
+        final double minFilled = constants.minOneLineFill.getValue() * (right - left);
         final List<Double> ordinates = new ArrayList<>();
+        int first = 0;
 
-        for (StaffFilament first : pieces) {
-            final double ordinate = skew.deskewed(first.getCenter2D()).getY();
-            double start = Double.MAX_VALUE;
-            double stop = 0;
-            int trueLength = 0;
+        for (double[] anchor : lineSections) {
+            while (lineSections.get(first)[0] < anchor[0] - params.maxOneLineDy) {
+                first++;
+            }
 
-            for (StaffFilament piece : pieces) {
-                final double dy = skew.deskewed(piece.getCenter2D()).getY() - ordinate;
+            final List<double[]> row = new ArrayList<>();
 
-                if (Math.abs(dy) <= params.maxOneLineDy) {
-                    start = Math.min(start, piece.getBounds().getMinX());
-                    stop = Math.max(stop, piece.getBounds().getMaxX());
-                    trueLength += piece.getTrueLength();
+            for (int i = first; i < lineSections.size(); i++) {
+                final double[] section = lineSections.get(i);
+
+                if (section[0] > anchor[0] + params.maxOneLineDy) {
+                    break;
+                }
+
+                row.add(section);
+            }
+
+            row.sort((s1, s2) -> Double.compare(s1[1], s2[1]));
+
+            if ((row.get(0)[1] > left) || (row.stream().mapToDouble(sct -> sct[2]).max()
+                    .getAsDouble() < right)) {
+                continue;
+            }
+
+            double filled = 0;
+            double covered = left;
+
+            for (double[] section : row) {
+                final double stop = Math.min(section[2], right);
+
+                if (stop > covered) {
+                    filled += stop - Math.max(section[1], covered);
+                    covered = stop;
                 }
             }
 
-            if ((start <= left) && (stop >= right)
-                    && (trueLength >= constants.minOneLineFill.getValue() * (right - left))) {
-                ordinates.add(ordinate);
+            if (filled >= minFilled) {
+                ordinates.add(anchor[0]);
             }
         }
 
@@ -2237,6 +2277,8 @@ public class BarsRetriever
      */
     private void purgeExtendingPeaks (List<StaffFilament> discardedLines)
     {
+        List<double[]> lineSections = null;
+
         for (SystemInfo system : sheet.getSystems()) {
             if (system.getStaves().size() >= params.largeSystemStaffCount) {
                 continue; // We cannot not ruin a whole column of large system here!
@@ -2247,22 +2289,39 @@ public class BarsRetriever
                 final StaffProjector projector = projectorOf(staff);
                 final List<StaffPeak> peaks = projector.getPeaks();
                 final int iStart = projector.getStartPeakIndex();
-                final List<Double> oneLineStaffOrdinates = getOneLineStaffOrdinates(
-                        staff,
-                        discardedLines);
+                List<Double> oneLineStaffOrdinates = null;
                 final Set<StaffPeak> toRemove = new LinkedHashSet<>();
 
                 for (int i = iStart + 1; i < peaks.size(); i++) {
                     StaffPeak peak = peaks.get(i);
                     double ext = extensionOf(peak, side);
 
-                    if ((ext > params.maxBarExtension)
-                            && !reachesOneLineStaff(peak, side, oneLineStaffOrdinates)) {
-                        if (peak.isVip()) {
-                            logger.info("VIP removed {} long {}", side, peak);
+                    if (ext > params.maxBarExtension) {
+                        boolean reaches = false;
+
+                        try {
+                            if (oneLineStaffOrdinates == null) {
+                                if (lineSections == null) {
+                                    lineSections = getLineSections(discardedLines);
+                                }
+
+                                oneLineStaffOrdinates = getOneLineStaffOrdinates(
+                                        staff,
+                                        lineSections);
+                            }
+
+                            reaches = reachesOneLineStaff(peak, side, oneLineStaffOrdinates);
+                        } catch (RuntimeException ex) {
+                            logger.warn("Could not check one-line staff for {}", peak, ex);
                         }
 
-                        toRemove.add(peak);
+                        if (!reaches) {
+                            if (peak.isVip()) {
+                                logger.info("VIP removed {} long {}", side, peak);
+                            }
+
+                            toRemove.add(peak);
+                        }
                     }
                 }
 
@@ -2475,24 +2534,79 @@ public class BarsRetriever
                                          VerticalSide side,
                                          List<Double> oneLineStaffOrdinates)
     {
-        final double x = (peak.getStart() + peak.getStop()) / 2.0;
-        final int end = (side == TOP) ? peak.getTop() : peak.getBottom();
-        final double ordinate = sheet.getSkew().deskewed(new Point2D.Double(x, end)).getY();
+        final Skew skew = sheet.getSkew();
         final int direction = (side == TOP) ? -1 : 1;
+        final Point2D end = new Point2D.Double(
+                (peak.getStart() + peak.getStop()) / 2.0,
+                (side == TOP) ? peak.getTop() : peak.getBottom());
+        final Point2D deskewedEnd = skew.deskewed(end);
         final double[] gaps = oneLineStaffOrdinates.stream() //
-                .mapToDouble(y -> direction * (y - ordinate)) //
+                .mapToDouble(y -> direction * (y - deskewedEnd.getY())) //
                 .filter(gap -> gap > 0) //
                 .sorted() //
                 .toArray();
         double previousGap = 0;
 
         for (double gap : gaps) {
-            if ((gap - previousGap >= params.minOneLineGap)
-                    && peakGraph.isInkContinuous(peak, side, direction * gap)) {
-                return true;
+            if (gap - previousGap >= params.minOneLineGap) {
+                final Point2D far = skew.skewed(
+                        new Point2D.Double(
+                                deskewedEnd.getX(),
+                                deskewedEnd.getY() + (direction * gap)));
+
+                return isInkUnbroken(peak, end, far);
             }
 
             previousGap = gap;
+        }
+
+        return false;
+    }
+
+    //---------------//
+    // isInkUnbroken //
+    //---------------//
+    private boolean isInkUnbroken (StaffPeak peak,
+                                   Point2D near,
+                                   Point2D far)
+    {
+        final ByteProcessor binary = sheet.getPicture().getSource(Picture.SourceKey.BINARY);
+        final double dy = far.getY() - near.getY();
+        final int rows = (int) Math.ceil(Math.abs(dy) + params.maxOneLineDy);
+        final int direction = (dy < 0) ? -1 : 1;
+        final double halfWidth = (peak.getStop() - peak.getStart()) / 2.0;
+        int whiteRun = 0;
+
+        for (int k = 0; k <= rows; k++) {
+            final int y = (int) Math.rint(near.getY() + (direction * k));
+            final double x = near.getX() + (((far.getX() - near.getX()) * k) / Math.abs(dy));
+            final int xMin = (int) Math.floor(x - halfWidth);
+            final int xMax = (int) Math.ceil(x + halfWidth);
+
+            if ((y < 0) || (y >= binary.getHeight()) || (xMin < 0) || (xMax >= binary
+                    .getWidth())) {
+                return false;
+            }
+
+            boolean black = false;
+
+            for (int xi = xMin; xi <= xMax; xi++) {
+                if (binary.get(xi, y) == 0) {
+                    black = true;
+
+                    break;
+                }
+            }
+
+            if (black) {
+                if (k >= Math.abs(dy) - params.maxOneLineDy) {
+                    return true;
+                }
+
+                whiteRun = 0;
+            } else if (++whiteRun > params.maxOneLineDy) {
+                return false;
+            }
         }
 
         return false;
