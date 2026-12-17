@@ -1511,13 +1511,15 @@ public class BarsRetriever
         final List<double[]> lineSections = new ArrayList<>();
 
         for (StaffFilament line : discardedLines) {
+            final double ordinate = skew.deskewed(line.getCenter2D()).getY();
+
             for (Section section : line.getMembers()) {
                 final Rectangle box = section.getBounds();
-                final Point2D start = skew.deskewed(
-                        new Point2D.Double(box.x, box.getCenterY()));
-                final Point2D stop = skew.deskewed(
-                        new Point2D.Double(box.getMaxX(), box.getCenterY()));
-                lineSections.add(new double[] { start.getY(), start.getX(), stop.getX() });
+                final double start = skew.deskewed(new Point2D.Double(box.x, box.getCenterY()))
+                        .getX();
+                final double stop = skew.deskewed(
+                        new Point2D.Double(box.getMaxX(), box.getCenterY())).getX();
+                lineSections.add(new double[] { ordinate, start, stop });
             }
         }
 
@@ -1532,16 +1534,20 @@ public class BarsRetriever
     private List<Double> getOneLineStaffOrdinates (Staff staff,
                                                    List<double[]> lineSections)
     {
-        final Skew skew = sheet.getSkew();
-        final double left = skew.deskewed(staff.getFirstLine().getEndPoint(LEFT)).getX()
-                + scale.getInterline();
-        final double right = skew.deskewed(staff.getFirstLine().getEndPoint(RIGHT)).getX()
-                - scale.getInterline();
+        final double left = deskewedAbscissa(staff, LEFT) + scale.getInterline();
+        final double right = deskewedAbscissa(staff, RIGHT) - scale.getInterline();
         final double minFilled = constants.minOneLineFill.getValue() * (right - left);
         final List<Double> ordinates = new ArrayList<>();
         int first = 0;
+        double previous = Double.NaN;
 
         for (double[] anchor : lineSections) {
+            if (anchor[0] == previous) {
+                continue;
+            }
+
+            previous = anchor[0];
+
             while (lineSections.get(first)[0] < anchor[0] - params.maxOneLineDy) {
                 first++;
             }
@@ -1583,6 +1589,18 @@ public class BarsRetriever
         }
 
         return ordinates;
+    }
+
+    //------------------//
+    // deskewedAbscissa //
+    //------------------//
+    private double deskewedAbscissa (Staff staff,
+                                     HorizontalSide side)
+    {
+        final int x = staff.getAbscissa(side);
+
+        return sheet.getSkew().deskewed(new Point2D.Double(x, staff.getFirstLine().yAt(x)))
+                .getX();
     }
 
     //--------------------//
