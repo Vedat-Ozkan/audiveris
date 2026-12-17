@@ -150,7 +150,7 @@ public class GridBuilder
 
             // Retrieve the vertical barlines and thus the systems
             watch.start("retrieveBarlines");
-            barsRetriever.process();
+            barsRetriever.process(linesRetriever.getDiscardedFilaments());
 
             // Complete the staff lines w/ sections & filaments left over
             watch.start("completeLines");

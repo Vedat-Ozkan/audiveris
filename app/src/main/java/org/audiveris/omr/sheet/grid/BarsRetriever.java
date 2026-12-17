@@ -45,6 +45,7 @@ import org.audiveris.omr.sheet.Part;
 import org.audiveris.omr.sheet.ProcessingSwitch;
 import org.audiveris.omr.sheet.Scale;
 import org.audiveris.omr.sheet.Sheet;
+import org.audiveris.omr.sheet.Skew;
 import org.audiveris.omr.sheet.Staff;
 import org.audiveris.omr.sheet.StaffManager;
 import org.audiveris.omr.sheet.SystemInfo;
@@ -102,6 +103,7 @@ import java.awt.Stroke;
 import java.awt.geom.Area;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
+import java.awt.geom.Point2D;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -1497,6 +1499,52 @@ public class BarsRetriever
         return groups;
     }
 
+    //--------------------------//
+    // getOneLineStaffOrdinates //
+    //--------------------------//
+    private List<Double> getOneLineStaffOrdinates (Staff staff,
+                                                   List<StaffFilament> discardedLines)
+    {
+        final int left = staff.getAbscissa(LEFT) + scale.getInterline();
+        final int right = staff.getAbscissa(RIGHT) - scale.getInterline();
+        final List<StaffFilament> pieces = new ArrayList<>();
+
+        for (StaffFilament line : discardedLines) {
+            final Rectangle box = line.getBounds();
+
+            if ((box.x < right) && (box.getMaxX() > left)) {
+                pieces.add(line);
+            }
+        }
+
+        final Skew skew = sheet.getSkew();
+        final List<Double> ordinates = new ArrayList<>();
+
+        for (StaffFilament first : pieces) {
+            final double ordinate = skew.deskewed(first.getCenter2D()).getY();
+            double start = Double.MAX_VALUE;
+            double stop = 0;
+            int trueLength = 0;
+
+            for (StaffFilament piece : pieces) {
+                final double dy = skew.deskewed(piece.getCenter2D()).getY() - ordinate;
+
+                if (Math.abs(dy) <= params.maxOneLineDy) {
+                    start = Math.min(start, piece.getBounds().getMinX());
+                    stop = Math.max(stop, piece.getBounds().getMaxX());
+                    trueLength += piece.getTrueLength();
+                }
+            }
+
+            if ((start <= left) && (stop >= right)
+                    && (trueLength >= constants.minOneLineFill.getValue() * (right - left))) {
+                ordinates.add(ordinate);
+            }
+        }
+
+        return ordinates;
+    }
+
     //--------------------//
     // getSectionsByWidth //
     //--------------------//
@@ -1946,9 +1994,10 @@ public class BarsRetriever
      * Retrieve all barlines, brackets and braces in the sheet and create systems,
      * groups and parts.
      *
+     * @param discardedLines line filaments that belong to no staff
      * @throws StepException raised if processing must stop
      */
-    public void process ()
+    public void process (List<StaffFilament> discardedLines)
         throws StepException
     {
         final StopWatch watch = new StopWatch("BarRetriever");
@@ -1992,7 +2041,7 @@ public class BarsRetriever
         purgeUnalignedBars(); // On multi-staff systems, purge unaligned bars
 
         watch.start("purgeExtendingPeaks");
-        purgeExtendingPeaks(); // Purge peaks extending beyond system staves
+        purgeExtendingPeaks(discardedLines); // Purge peaks extending beyond system staves
 
         watch.start("refineRightEnd");
         refineRightEnds(); // Define precise right end of each staff
@@ -2178,12 +2227,15 @@ public class BarsRetriever
     // purgeExtendingPeaks //
     //---------------------//
     /**
-     * Purge bars extending above system top staff or below system bottom staff.
+     * Purge bars extending above system top staff or below system bottom staff, unless they reach
+     * a one-line staff that was not retrieved as a staff.
      * <p>
      * This purge apply only to peaks on right of start column, since brackets and braces, as
      * well as the start column itself, can extend past top/bottom staves.
+     *
+     * @param discardedLines line filaments that belong to no staff
      */
-    private void purgeExtendingPeaks ()
+    private void purgeExtendingPeaks (List<StaffFilament> discardedLines)
     {
         for (SystemInfo system : sheet.getSystems()) {
             if (system.getStaves().size() >= params.largeSystemStaffCount) {
@@ -2195,13 +2247,17 @@ public class BarsRetriever
                 final StaffProjector projector = projectorOf(staff);
                 final List<StaffPeak> peaks = projector.getPeaks();
                 final int iStart = projector.getStartPeakIndex();
+                final List<Double> oneLineStaffOrdinates = getOneLineStaffOrdinates(
+                        staff,
+                        discardedLines);
                 final Set<StaffPeak> toRemove = new LinkedHashSet<>();
 
                 for (int i = iStart + 1; i < peaks.size(); i++) {
                     StaffPeak peak = peaks.get(i);
                     double ext = extensionOf(peak, side);
 
-                    if (ext > params.maxBarExtension) {
+                    if ((ext > params.maxBarExtension)
+                            && !reachesOneLineStaff(peak, side, oneLineStaffOrdinates)) {
                         if (peak.isVip()) {
                             logger.info("VIP removed {} long {}", side, peak);
                         }
@@ -2412,6 +2468,36 @@ public class BarsRetriever
         }
     }
 
+    //---------------------//
+    // reachesOneLineStaff //
+    //---------------------//
+    private boolean reachesOneLineStaff (StaffPeak peak,
+                                         VerticalSide side,
+                                         List<Double> oneLineStaffOrdinates)
+    {
+        final double x = (peak.getStart() + peak.getStop()) / 2.0;
+        final int end = (side == TOP) ? peak.getTop() : peak.getBottom();
+        final double ordinate = sheet.getSkew().deskewed(new Point2D.Double(x, end)).getY();
+        final int direction = (side == TOP) ? -1 : 1;
+        final double[] gaps = oneLineStaffOrdinates.stream() //
+                .mapToDouble(y -> direction * (y - ordinate)) //
+                .filter(gap -> gap > 0) //
+                .sorted() //
+                .toArray();
+        double previousGap = 0;
+
+        for (double gap : gaps) {
+            if ((gap - previousGap >= params.minOneLineGap)
+                    && peakGraph.isInkContinuous(peak, side, direction * gap)) {
+                return true;
+            }
+
+            previousGap = gap;
+        }
+
+        return false;
+    }
+
     //------------//
     // recordBars //
     //------------//
@@ -2606,6 +2692,18 @@ public class BarsRetriever
                 1.0,
                 "Maximum extension for a barline above or below staff line");
 
+        private final Constant.Ratio minOneLineFill = new Constant.Ratio(
+                0.3,
+                "Minimum filled part of a line to be considered as a one-line staff");
+
+        private final Scale.Fraction minOneLineGap = new Scale.Fraction(
+                2.0,
+                "Minimum vertical gap between a one-line staff and any line next to it");
+
+        private final Scale.Fraction maxOneLineDy = new Scale.Fraction(
+                0.25,
+                "Maximum ordinate shift between pieces of a one-line staff");
+
         private final Scale.Fraction maxLinesLeftToStartBar = new Scale.Fraction(
                 0.15,
                 "Maximum dx between left end of staff lines and start bar");
@@ -2732,6 +2830,10 @@ public class BarsRetriever
 
         final double maxBarExtension;
 
+        final double minOneLineGap;
+
+        final double maxOneLineDy;
+
         final int maxLinesLeftToStartBar;
 
         final int maxDoubleBarGap;
@@ -2790,6 +2892,8 @@ public class BarsRetriever
             largeSystemStaffCount = constants.largeSystemStaffCount.getValue();
             minNormedDeltaWidth = constants.minThinThickDelta.getValue();
             maxBarExtension = scale.toPixels(constants.maxBarExtension);
+            minOneLineGap = scale.toPixelsDouble(constants.minOneLineGap);
+            maxOneLineDy = scale.toPixelsDouble(constants.maxOneLineDy);
             maxLinesLeftToStartBar = scale.toPixels(constants.maxLinesLeftToStartBar);
             maxDoubleBarGap = scale.toPixels(constants.maxDoubleBarGap);
             minMeasureWidth = scale.toPixels(constants.minMeasureWidth);

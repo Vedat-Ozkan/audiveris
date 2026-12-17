@@ -415,7 +415,6 @@ public class PeakGraph
      */
     private BarConnection checkConnection (BarAlignment alignment)
     {
-        ByteProcessor pixelFilter = sheet.getPicture().getSource(Picture.SourceKey.BINARY);
         StaffPeak p1 = alignment.topPeak;
         StaffPeak p2 = alignment.bottomPeak;
         final boolean vip = p1.isVip() && p2.isVip();
@@ -429,14 +428,13 @@ public class PeakGraph
                 new Line2D.Double(
                         new Point2D.Double(p1.getStop(), p1.getBottom()),
                         new Point2D.Double(p2.getStop(), p2.getTop())));
-        final AreaUtil.CoreData data = AreaUtil.verticalCore(pixelFilter, leftLine, rightLine);
+        final AreaUtil.CoreData data = getInk(leftLine, rightLine);
 
         if (vip) {
             logger.info("VIP running checkConnection {} and {} {}", p1, p2, data);
         }
 
-        if ((data.gap <= params.maxConnectionGap)
-                && (data.whiteRatio <= params.maxConnectionWhiteRatio)) {
+        if (isContinuous(data)) {
             double gapImpact = 1 - (data.gap / (double) params.maxConnectionGap);
             double whiteImpact = 1 - (data.whiteRatio / params.maxConnectionWhiteRatio);
             BarConnection connection = new BarConnection(sheet, alignment, gapImpact, whiteImpact);
@@ -928,6 +926,17 @@ public class PeakGraph
         return groups;
     }
 
+    //--------//
+    // getInk //
+    //--------//
+    private AreaUtil.CoreData getInk (GeoPath leftLine,
+                                      GeoPath rightLine)
+    {
+        final ByteProcessor pixelFilter = sheet.getPicture().getSource(Picture.SourceKey.BINARY);
+
+        return AreaUtil.verticalCore(pixelFilter, leftLine, rightLine);
+    }
+
     //------------------//
     // getMaxPeaksWidth //
     //------------------//
@@ -1129,6 +1138,37 @@ public class PeakGraph
         }
 
         return all.subList(iMin, iMax + 1);
+    }
+
+    //--------------//
+    // isContinuous //
+    //--------------//
+    private boolean isContinuous (AreaUtil.CoreData ink)
+    {
+        return (ink.gap <= params.maxConnectionGap)
+                && (ink.whiteRatio <= params.maxConnectionWhiteRatio);
+    }
+
+    //-----------------//
+    // isInkContinuous //
+    //-----------------//
+    public boolean isInkContinuous (StaffPeak peak,
+                                    VerticalSide side,
+                                    double dy)
+    {
+        final double dx = -sheet.getSkew().getSlope() * dy;
+        final int y = (side == TOP) ? peak.getTop() : peak.getBottom();
+        final GeoPath[] limits = new GeoPath[2];
+
+        for (int i = 0; i < limits.length; i++) {
+            final int x = (i == 0) ? peak.getStart() : peak.getStop();
+            final Point2D near = new Point2D.Double(x, y);
+            final Point2D far = new Point2D.Double(x + dx, y + dy);
+            limits[i] = new GeoPath(
+                    (side == TOP) ? new Line2D.Double(far, near) : new Line2D.Double(near, far));
+        }
+
+        return isContinuous(getInk(limits[0], limits[1]));
     }
 
     //-------------//

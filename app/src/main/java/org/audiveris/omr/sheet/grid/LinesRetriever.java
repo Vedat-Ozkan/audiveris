@@ -768,6 +768,14 @@ public class LinesRetriever
         return stickers;
     }
 
+    //-----------------------//
+    // getDiscardedFilaments //
+    //-----------------------//
+    public List<StaffFilament> getDiscardedFilaments ()
+    {
+        return discardedFilaments;
+    }
+
     //---------------------------//
     // includeDiscardedFilaments //
     //---------------------------//
