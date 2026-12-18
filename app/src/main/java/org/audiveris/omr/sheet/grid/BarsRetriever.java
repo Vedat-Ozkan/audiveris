@@ -2611,7 +2611,7 @@ public class BarsRetriever
         final Rectangle box = line.getBounds();
         final double onLine = Math.max(box.x, Math.min(box.getMaxX(), x));
 
-        return sheet.getSkew().deskewed(new Point2D.Double(x, line.yAt(onLine))).getY();
+        return sheet.getSkew().deskewed(new Point2D.Double(onLine, line.yAt(onLine))).getY();
     }
 
     //---------------//
