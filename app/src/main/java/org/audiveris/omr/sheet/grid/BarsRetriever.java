@@ -111,6 +111,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -1505,10 +1506,10 @@ public class BarsRetriever
     //------------------//
     // getLineSections //
     //------------------//
-    private List<double[]> getLineSections (List<StaffFilament> discardedLines)
+    private List<LineSection> getLineSections (List<StaffFilament> discardedLines)
     {
         final Skew skew = sheet.getSkew();
-        final List<double[]> lineSections = new ArrayList<>();
+        final List<LineSection> lineSections = new ArrayList<>();
 
         for (StaffFilament line : discardedLines) {
             final double ordinate = skew.deskewed(line.getCenter2D()).getY();
@@ -1519,76 +1520,88 @@ public class BarsRetriever
                         .getX();
                 final double stop = skew.deskewed(
                         new Point2D.Double(box.getMaxX(), box.getCenterY())).getX();
-                lineSections.add(new double[] { ordinate, start, stop });
+                lineSections.add(new LineSection(line, ordinate, start, stop));
             }
         }
 
-        lineSections.sort((s1, s2) -> Double.compare(s1[0], s2[0]));
+        lineSections.sort(Comparator.comparingDouble(LineSection::ordinate));
 
         return lineSections;
     }
 
-    //--------------------------//
-    // getOneLineStaffOrdinates //
-    //--------------------------//
-    private List<Double> getOneLineStaffOrdinates (Staff staff,
-                                                   List<double[]> lineSections)
+    //------------------//
+    // getOneLineStaves //
+    //------------------//
+    private List<List<StaffFilament>> getOneLineStaves (Staff staff,
+                                                        List<LineSection> lineSections)
     {
         final double left = deskewedAbscissa(staff, LEFT) + scale.getInterline();
         final double right = deskewedAbscissa(staff, RIGHT) - scale.getInterline();
+        final List<List<StaffFilament>> oneLineStaves = new ArrayList<>();
+
+        if (right <= left) {
+            return oneLineStaves;
+        }
+
         final double minFilled = constants.minOneLineFill.getValue() * (right - left);
-        final List<Double> ordinates = new ArrayList<>();
         int first = 0;
         double previous = Double.NaN;
 
-        for (double[] anchor : lineSections) {
-            if (anchor[0] == previous) {
+        for (LineSection anchor : lineSections) {
+            if (anchor.ordinate() == previous) {
                 continue;
             }
 
-            previous = anchor[0];
+            previous = anchor.ordinate();
 
-            while (lineSections.get(first)[0] < anchor[0] - params.maxOneLineDy) {
+            while (lineSections.get(first).ordinate() < anchor.ordinate() - params.maxOneLineDy) {
                 first++;
             }
 
-            final List<double[]> row = new ArrayList<>();
+            final List<LineSection> row = new ArrayList<>();
 
             for (int i = first; i < lineSections.size(); i++) {
-                final double[] section = lineSections.get(i);
+                final LineSection section = lineSections.get(i);
 
-                if (section[0] > anchor[0] + params.maxOneLineDy) {
+                if (section.ordinate() > anchor.ordinate() + params.maxOneLineDy) {
                     break;
                 }
 
-                row.add(section);
+                if ((section.stop() > left - scale.getInterline())
+                        && (section.start() < right + scale.getInterline())) {
+                    row.add(section);
+                }
             }
 
-            row.sort((s1, s2) -> Double.compare(s1[1], s2[1]));
+            if (row.isEmpty()) {
+                continue;
+            }
 
-            if ((row.get(0)[1] > left) || (row.stream().mapToDouble(sct -> sct[2]).max()
-                    .getAsDouble() < right)) {
+            row.sort(Comparator.comparingDouble(LineSection::start));
+
+            if ((row.get(0).start() > left) || (row.stream().mapToDouble(LineSection::stop)
+                    .max().getAsDouble() < right)) {
                 continue;
             }
 
             double filled = 0;
             double covered = left;
 
-            for (double[] section : row) {
-                final double stop = Math.min(section[2], right);
+            for (LineSection section : row) {
+                final double stop = Math.min(section.stop(), right);
 
                 if (stop > covered) {
-                    filled += stop - Math.max(section[1], covered);
+                    filled += stop - Math.max(section.start(), covered);
                     covered = stop;
                 }
             }
 
             if (filled >= minFilled) {
-                ordinates.add(anchor[0]);
+                oneLineStaves.add(row.stream().map(LineSection::line).distinct().toList());
             }
         }
 
-        return ordinates;
+        return oneLineStaves;
     }
 
     //------------------//
@@ -2295,7 +2308,7 @@ public class BarsRetriever
      */
     private void purgeExtendingPeaks (List<StaffFilament> discardedLines)
     {
-        List<double[]> lineSections = null;
+        List<LineSection> lineSections = null;
 
         for (SystemInfo system : sheet.getSystems()) {
             if (system.getStaves().size() >= params.largeSystemStaffCount) {
@@ -2307,7 +2320,7 @@ public class BarsRetriever
                 final StaffProjector projector = projectorOf(staff);
                 final List<StaffPeak> peaks = projector.getPeaks();
                 final int iStart = projector.getStartPeakIndex();
-                List<Double> oneLineStaffOrdinates = null;
+                List<List<StaffFilament>> oneLineStaves = null;
                 final Set<StaffPeak> toRemove = new LinkedHashSet<>();
 
                 for (int i = iStart + 1; i < peaks.size(); i++) {
@@ -2318,17 +2331,15 @@ public class BarsRetriever
                         boolean reaches = false;
 
                         try {
-                            if (oneLineStaffOrdinates == null) {
+                            if (oneLineStaves == null) {
                                 if (lineSections == null) {
                                     lineSections = getLineSections(discardedLines);
                                 }
 
-                                oneLineStaffOrdinates = getOneLineStaffOrdinates(
-                                        staff,
-                                        lineSections);
+                                oneLineStaves = getOneLineStaves(staff, lineSections);
                             }
 
-                            reaches = reachesOneLineStaff(peak, side, oneLineStaffOrdinates);
+                            reaches = reachesOneLineStaff(peak, side, oneLineStaves);
                         } catch (RuntimeException ex) {
                             logger.warn("Could not check one-line staff for {}", peak, ex);
                         }
@@ -2550,7 +2561,7 @@ public class BarsRetriever
     //---------------------//
     private boolean reachesOneLineStaff (StaffPeak peak,
                                          VerticalSide side,
-                                         List<Double> oneLineStaffOrdinates)
+                                         List<List<StaffFilament>> oneLineStaves)
     {
         final Skew skew = sheet.getSkew();
         final int direction = (side == TOP) ? -1 : 1;
@@ -2558,8 +2569,8 @@ public class BarsRetriever
                 (peak.getStart() + peak.getStop()) / 2.0,
                 (side == TOP) ? peak.getTop() : peak.getBottom());
         final Point2D deskewedEnd = skew.deskewed(end);
-        final double[] gaps = oneLineStaffOrdinates.stream() //
-                .mapToDouble(y -> direction * (y - deskewedEnd.getY())) //
+        final double[] gaps = oneLineStaves.stream() //
+                .mapToDouble(row -> direction * (heightAt(row, end.getX()) - deskewedEnd.getY())) //
                 .filter(gap -> gap > 0) //
                 .sorted() //
                 .toArray();
@@ -2581,6 +2592,21 @@ public class BarsRetriever
         return false;
     }
 
+    //----------//
+    // heightAt //
+    //----------//
+    private double heightAt (List<StaffFilament> oneLineStaff,
+                             double x)
+    {
+        final StaffFilament line = oneLineStaff.stream() //
+                .min(Comparator.comparingDouble(l -> Math.max(
+                        0,
+                        Math.max(l.getBounds().x - x, x - l.getBounds().getMaxX())))) //
+                .get();
+
+        return sheet.getSkew().deskewed(new Point2D.Double(x, line.yAt(x))).getY();
+    }
+
     //---------------//
     // isInkUnbroken //
     //---------------//
@@ -2594,15 +2620,15 @@ public class BarsRetriever
         final int direction = (dy < 0) ? -1 : 1;
         final double halfWidth = (peak.getStop() - peak.getStart()) / 2.0;
         int whiteRun = 0;
+        int whiteRows = 0;
 
         for (int k = 0; k <= rows; k++) {
             final int y = (int) Math.rint(near.getY() + (direction * k));
             final double x = near.getX() + (((far.getX() - near.getX()) * k) / Math.abs(dy));
-            final int xMin = (int) Math.floor(x - halfWidth);
-            final int xMax = (int) Math.ceil(x + halfWidth);
+            final int xMin = Math.max(0, (int) Math.floor(x - halfWidth));
+            final int xMax = Math.min(binary.getWidth() - 1, (int) Math.ceil(x + halfWidth));
 
-            if ((y < 0) || (y >= binary.getHeight()) || (xMin < 0) || (xMax >= binary
-                    .getWidth())) {
+            if ((y < 0) || (y >= binary.getHeight()) || (xMin > xMax)) {
                 return false;
             }
 
@@ -2618,12 +2644,16 @@ public class BarsRetriever
 
             if (black) {
                 if (k >= Math.abs(dy) - params.maxOneLineDy) {
-                    return true;
+                    return whiteRows <= constants.maxOneLineWhiteRatio.getValue() * k;
                 }
 
                 whiteRun = 0;
-            } else if (++whiteRun > params.maxOneLineDy) {
-                return false;
+            } else {
+                whiteRows++;
+
+                if (++whiteRun > params.maxOneLineDy) {
+                    return false;
+                }
             }
         }
 
@@ -2830,7 +2860,11 @@ public class BarsRetriever
 
         private final Scale.Fraction minOneLineGap = new Scale.Fraction(
                 2.0,
-                "Minimum vertical gap between a one-line staff and any line next to it");
+                "Minimum vertical gap before a one-line staff, from the staff or the line before it");
+
+        private final Constant.Ratio maxOneLineWhiteRatio = new Constant.Ratio(
+                0.25,
+                "Maximum white ratio along a barline that runs on to a one-line staff");
 
         private final Scale.Fraction maxOneLineDy = new Scale.Fraction(
                 0.25,
@@ -2949,6 +2983,16 @@ public class BarsRetriever
         private final Scale.AreaFraction serifMinWeight = new Scale.AreaFraction(
                 0.2,
                 "Minimum weight for bracket serif");
+    }
+
+    //-------------//
+    // LineSection //
+    //-------------//
+    private record LineSection(StaffFilament line,
+                               double ordinate,
+                               double start,
+                               double stop)
+    {
     }
 
     //------------//
