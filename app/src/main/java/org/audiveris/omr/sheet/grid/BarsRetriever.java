@@ -2608,7 +2608,10 @@ public class BarsRetriever
                         Math.max(l.getBounds().x - x, x - l.getBounds().getMaxX())))) //
                 .get();
 
-        return sheet.getSkew().deskewed(new Point2D.Double(x, line.yAt(x))).getY();
+        final Rectangle box = line.getBounds();
+        final double onLine = Math.max(box.x, Math.min(box.getMaxX(), x));
+
+        return sheet.getSkew().deskewed(new Point2D.Double(x, line.yAt(onLine))).getY();
     }
 
     //---------------//
@@ -2863,7 +2866,7 @@ public class BarsRetriever
                 "Minimum filled part of a line to be considered as a one-line staff");
 
         private final Scale.Fraction minOneLineGap = new Scale.Fraction(
-                2.0,
+                3.0,
                 "Minimum vertical gap before a one-line staff, from the staff or the line before it");
 
         private final Constant.Ratio maxOneLineWhiteRatio = new Constant.Ratio(
