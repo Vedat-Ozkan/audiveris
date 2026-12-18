@@ -1588,6 +1588,10 @@ public class BarsRetriever
             double covered = left;
 
             for (LineSection section : row) {
+                if (section.start() >= right) {
+                    break;
+                }
+
                 final double stop = Math.min(section.stop(), right);
 
                 if (stop > covered) {
